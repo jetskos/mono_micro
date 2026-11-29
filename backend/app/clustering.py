@@ -18,7 +18,6 @@ def _build_domain_graph(nodes: list[dict], edges: list[dict]) -> tuple[nx.Graph,
 
     excluded_ids = shared_ids | config_ids
 
-    # Build weighted undirected graph of business/domain classes only
     G = nx.Graph()
     for n in nodes:
         if n["full_name"] not in excluded_ids:
@@ -29,13 +28,11 @@ def _build_domain_graph(nodes: list[dict], edges: list[dict]) -> tuple[nx.Graph,
         if src in excluded_ids or dst in excluded_ids or src == dst:
             continue
         w = e.get("weight", 1)
-        # If bidirectional edges exist (A->B and B->A), sum their weights
         if G.has_edge(src, dst):
             G[src][dst]["weight"] += w
         else:
             G.add_edge(src, dst, weight=w)
 
-    # Pull out isolated classes (no domain edges) into infrastructure/system bucket
     isolated_ids = [nid for nid in list(G.nodes()) if G.degree(nid) == 0]
     G.remove_nodes_from(isolated_ids)
 
@@ -45,17 +42,11 @@ def _build_domain_graph(nodes: list[dict], edges: list[dict]) -> tuple[nx.Graph,
 
 
 def _guess_default_name(cluster_nodes: list[dict], index: int) -> str:
-    """
-    Deterministic fallback name based on primary @Entity or package name
-    (will be enriched by our LLM semantic namer in Milestone 3B).
-    """
     entities = [n["name"] for n in cluster_nodes if n["layer"] == "ENTITY"]
     if entities:
-        # Sort for stable naming, pick up to 2 core entity names
         label = "-".join(sorted(entities)[:2]).lower()
         return f"{label}-service"
 
-    # Fallback to most common last package segment
     pkg_counts: dict[str, int] = {}
     for n in cluster_nodes:
         seg = n["package"].split(".")[-1] if n["package"] else "core"
@@ -64,44 +55,110 @@ def _guess_default_name(cluster_nodes: list[dict], index: int) -> str:
     return f"{top_pkg}-service-{index}"
 
 
+def _detect_risks(
+    cross_service_deps: list[dict],
+    node_by_id: dict[str, dict],
+) -> tuple[list[list[str]], list[dict]]:
+    """Detect circular service dependencies, JPA relation splits, and distributed transaction risks."""
+    service_digraph = nx.DiGraph()
+    for dep in cross_service_deps:
+        service_digraph.add_edge(dep["from_service"], dep["to_service"])
+
+    circular_deps = [cycle for cycle in nx.simple_cycles(service_digraph)]
+    risks: list[dict] = []
+
+    for cycle in circular_deps:
+        chain = " -> ".join(cycle + [cycle[0]])
+        risks.append({
+            "type": "CIRCULAR_DEPENDENCY",
+            "severity": "HIGH",
+            "services": cycle,
+            "description": f"Circular dependency detected across services: {chain}. Risks creating a distributed monolith.",
+            "recommended_pattern": "Event-Driven Decoupling or Merge Candidate Services",
+        })
+
+    for dep in cross_service_deps:
+        src_node = node_by_id[dep["source_full_name"]]
+        dst_node = node_by_id[dep["target_full_name"]]
+
+        if dep["relation_type"] == "JPA_RELATION":
+            risks.append({
+                "type": "JPA_RELATION_SPLIT",
+                "severity": "HIGH",
+                "services": [dep["from_service"], dep["to_service"]],
+                "description": (
+                    f"JPA foreign-key relationship from {src_node['name']} to {dst_node['name']} "
+                    f"crosses boundary ({dep['from_service']} -> {dep['to_service']})."
+                ),
+                "recommended_pattern": "Replace JPA Join with ID Reference + API Composition",
+            })
+
+        elif dep["relation_type"] == "USES_DATA":
+            if src_node.get("is_transactional") or dst_node.get("is_transactional"):
+                risks.append({
+                    "type": "DISTRIBUTED_TRANSACTION",
+                    "severity": "HIGH",
+                    "services": [dep["from_service"], dep["to_service"]],
+                    "description": (
+                        f"Transactional boundary crossed: {src_node['name']} accesses {dst_node['name']} "
+                        f"across {dep['from_service']} -> {dep['to_service']}."
+                    ),
+                    "recommended_pattern": "Saga Pattern or Transactional Outbox",
+                })
+            else:
+                risks.append({
+                    "type": "CROSS_SERVICE_DATA_ACCESS",
+                    "severity": "MEDIUM",
+                    "services": [dep["from_service"], dep["to_service"]],
+                    "description": (
+                        f"{src_node['name']} directly references data class {dst_node['name']} "
+                        f"in {dep['to_service']}."
+                    ),
+                    "recommended_pattern": "Expose Read/Write REST API or Async Domain Event",
+                })
+
+    return circular_deps, risks
+
+
 def discover_microservices(nodes: list[dict], edges: list[dict], resolution: float = 1.0) -> dict:
     """
     Run weighted Louvain community detection and compute Coupling, Cohesion,
-    Modularity, and exact Cross-Service API boundaries.
+    Modularity, Cross-Service API boundaries, Circular Dependencies, and Migration Risks.
     """
     node_by_id = {n["full_name"]: n for n in nodes}
     G, shared_kernel, infrastructure = _build_domain_graph(nodes, edges)
 
     if G.number_of_nodes() == 0:
         return {
+            "advisory_note": "Candidate microservice decomposition generated from static AST & JPA analysis. Review detected risks before refactoring.",
             "resolution": resolution,
-            "metrics": {"modularity": 0.0, "service_count": 0, "cross_service_edges": 0},
+            "metrics": {
+                "modularity": 0.0,
+                "service_count": 0,
+                "cross_service_edges": 0,
+                "circular_dependency_count": 0,
+                "risk_count": 0,
+            },
             "microservices": [],
             "cross_service_dependencies": [],
+            "circular_dependencies": [],
+            "risks": [],
             "shared_kernel": [n["name"] for n in shared_kernel],
             "infrastructure": [n["name"] for n in infrastructure],
             "assignments": {},
         }
 
-    # 1. Run deterministic Louvain clustering (seed=42 guarantees reproducible results)
     communities = nx.community.louvain_communities(
-        G,
-        weight="weight",
-        resolution=resolution,
-        seed=42,
+        G, weight="weight", resolution=resolution, seed=42
     )
-
-    # Sort communities largest-first for clean, consistent numbering
     communities = sorted(communities, key=len, reverse=True)
 
-    # 2. Compute global Modularity score (Q)
     modularity = (
         round(nx.community.modularity(G, communities, weight="weight"), 4)
         if G.number_of_edges() > 0
         else 0.0
     )
 
-    # 3. Map each class -> its assigned microservice ID
     class_to_service: dict[str, str] = {}
     microservices: list[dict] = []
 
@@ -113,7 +170,6 @@ def discover_microservices(nodes: list[dict], edges: list[dict], resolution: flo
         for n in cluster_nodes:
             class_to_service[n["full_name"]] = service_id
 
-        # Calculate internal vs. external dependency weight for this service
         internal_weight = 0
         external_weight = 0
         for u in comm:
@@ -122,20 +178,33 @@ def discover_microservices(nodes: list[dict], edges: list[dict], resolution: flo
                     internal_weight += data["weight"]
                 else:
                     external_weight += data["weight"]
-        # Internal edges were counted twice (u->v and v->u) in undirected graph
         internal_weight //= 2
         total_weight = internal_weight + external_weight
         cohesion = round(internal_weight / total_weight, 3) if total_weight > 0 else 1.0
+
+        routes = []
+        for n in cluster_nodes:
+            routes.extend(n.get("http_routes", []))
+
+        tables = sorted({n["table_name"] for n in cluster_nodes if n.get("table_name")})
 
         microservices.append({
             "service_id": service_id,
             "suggested_name": service_name,
             "class_count": len(cluster_nodes),
             "entities": [n["name"] for n in cluster_nodes if n["layer"] == "ENTITY"],
+            "tables_owned": tables,
             "controllers": [n["name"] for n in cluster_nodes if n["layer"] == "CONTROLLER"],
             "repositories": [n["name"] for n in cluster_nodes if n["layer"] == "REPOSITORY"],
+            "http_routes": routes,
+            "transactional_classes": [n["name"] for n in cluster_nodes if n.get("is_transactional")],
             "classes": [
-                {"name": n["name"], "full_name": n["full_name"], "layer": n["layer"]}
+                {
+                    "name": n["name"],
+                    "full_name": n["full_name"],
+                    "layer": n["layer"],
+                    "is_transactional": n.get("is_transactional", False),
+                }
                 for n in cluster_nodes
             ],
             "metrics": {
@@ -145,7 +214,6 @@ def discover_microservices(nodes: list[dict], edges: list[dict], resolution: flo
             },
         })
 
-    # 4. Identify exact directed edges that cross microservice boundaries
     cross_service_deps = []
     for e in edges:
         src_svc = class_to_service.get(e["source"])
@@ -156,11 +224,20 @@ def discover_microservices(nodes: list[dict], edges: list[dict], resolution: flo
                 "to_service": dst_svc,
                 "source_class": node_by_id[e["source"]]["name"],
                 "target_class": node_by_id[e["target"]]["name"],
+                "source_full_name": e["source"],
+                "target_full_name": e["target"],
                 "relation_type": e["relation_type"],
                 "weight": e["weight"],
             })
 
-    # Track non-domain assignments too so Neo4j can tag every node
+    circular_deps, risks = _detect_risks(cross_service_deps, node_by_id)
+
+    # Clean internal full_name helper fields from public API response
+    public_cross_deps = [
+        {k: v for k, v in d.items() if k not in ("source_full_name", "target_full_name")}
+        for d in cross_service_deps
+    ]
+
     all_assignments = dict(class_to_service)
     for n in shared_kernel:
         all_assignments[n["full_name"]] = "shared-kernel"
@@ -168,14 +245,19 @@ def discover_microservices(nodes: list[dict], edges: list[dict], resolution: flo
         all_assignments[n["full_name"]] = "infrastructure"
 
     return {
+        "advisory_note": "Candidate microservice decomposition generated from static AST & JPA analysis. Review detected risks before refactoring.",
         "resolution": resolution,
         "metrics": {
             "modularity": modularity,
             "service_count": len(microservices),
-            "cross_service_edges": len(cross_service_deps),
+            "cross_service_edges": len(public_cross_deps),
+            "circular_dependency_count": len(circular_deps),
+            "risk_count": len(risks),
         },
         "microservices": microservices,
-        "cross_service_dependencies": cross_service_deps,
+        "cross_service_dependencies": public_cross_deps,
+        "circular_dependencies": circular_deps,
+        "risks": risks,
         "shared_kernel": [n["name"] for n in shared_kernel],
         "infrastructure": [n["name"] for n in infrastructure],
         "assignments": all_assignments,
