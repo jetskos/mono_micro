@@ -80,3 +80,14 @@ def load_project_graph(project_id: str) -> dict:
         "nodes": node_rows,
         "edges": edge_rows,
     }
+def save_cluster_assignments(project_id: str, assignments: dict[str, str]) -> None:
+    """Tag each JavaClass node in Neo4j with its discovered microservice cluster_id."""
+    rows = [{"full_name": full_name, "cluster_id": cid} for full_name, cid in assignments.items()]
+    db.run_query(
+        """
+        UNWIND $rows AS row
+        MATCH (c:JavaClass {project_id: $project_id, full_name: row.full_name})
+        SET c.cluster_id = row.cluster_id
+        """,
+        {"project_id": project_id, "rows": rows},
+    )
