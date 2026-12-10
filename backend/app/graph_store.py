@@ -1,4 +1,6 @@
 from app.database import db
+from datetime import datetime, timezone
+import uuid
 
 
 def ensure_constraints() -> None:
@@ -111,4 +113,53 @@ def save_cluster_assignments(project_id: str, assignments: dict[str, str]) -> No
         SET c.cluster_id = row.cluster_id
         """,
         {"project_id": project_id, "rows": rows},
+    )
+
+def save_decision(project_id: str, decision: dict) -> dict:
+    """Persist an architect decision (confirm, reject, merge, move, approve) in Neo4j."""
+    record = {
+        "decision_id": str(uuid.uuid4())[:8],
+        "project_id": project_id,
+        "action": decision["action"],
+        "author": decision.get("author", "architect"),
+        "target": decision.get("target", ""),
+        "comment": decision.get("comment", ""),
+        "impact_verdict": decision.get("impact_verdict", "N/A"),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    db.run_query(
+        """
+        CREATE (d:ArchitectureDecision {
+            decision_id: $decision_id,
+            project_id: $project_id,
+            action: $action,
+            author: $author,
+            target: $target,
+            comment: $comment,
+            impact_verdict: $impact_verdict,
+            created_at: $created_at
+        })
+        """,
+        record,
+    )
+    return record
+
+
+def list_decisions(project_id: str) -> list[dict]:
+    """Retrieve the chronological decision history for a project."""
+    return db.run_query(
+        """
+        MATCH (d:ArchitectureDecision {project_id: $project_id})
+        RETURN d.decision_id AS decision_id,
+               d.project_id AS project_id,
+               d.action AS action,
+               d.author AS author,
+               d.target AS target,
+               d.comment AS comment,
+               d.impact_verdict AS impact_verdict,
+               d.created_at AS created_at
+        ORDER BY d.created_at DESC
+        """,
+        {"project_id": project_id},
     )
