@@ -89,6 +89,8 @@ def _join_route(prefix: str, path: str) -> str:
 
 def _detect_layer(name: str, annotations: list[str], parents: list[str]) -> str:
     ann_set = set(annotations)
+    if "RuntimeHintsRegistrar" in parents or name.endswith("RuntimeHints"):
+        return "CONFIG"
     if "MappedSuperclass" in ann_set:
         return "SHARED_BASE"
     if "Entity" in ann_set:

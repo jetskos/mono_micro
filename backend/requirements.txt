@@ -6,3 +6,5 @@ tree-sitter
 tree-sitter-java
 networkx
 httpx
+PyJWT
+pytest
