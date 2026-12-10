@@ -9,6 +9,7 @@ from app.database import db
 from app.graph_store import load_project_graph, save_project_graph
 from app.clustering import discover_microservices
 from app.graph_store import load_project_graph, save_cluster_assignments, save_project_graph
+from app.llm_service import generate_semantic_recommendations
 
 # Automatically points to mono_micro/sample-monoliths/spring-petclinic
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
@@ -102,3 +103,22 @@ def cluster_monolith(req: ClusterRequest):
     # Omit the flat lookup map from the API response to keep JSON clean
     plan.pop("assignments", None)
     return {"project_id": req.project_id, **plan}
+
+@app.post("/recommend")
+def recommend_migration_plan(req: ClusterRequest):
+    """Run Louvain clustering + local LLM (Ollama) semantic naming & migration advice."""
+    graph = load_project_graph(req.project_id)
+    if not graph["nodes"]:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{req.project_id}' not found. Run POST /analyze first.",
+        )
+
+    plan = discover_microservices(graph["nodes"], graph["edges"], resolution=req.resolution)
+    save_cluster_assignments(req.project_id, plan["assignments"])
+    plan.pop("assignments", None)
+
+    try:
+        return generate_semantic_recommendations(req.project_id, plan)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
